@@ -7,6 +7,19 @@ services:
     ports:
       - "1883:1883"
 
+  frigate:
+    image: ghcr.io/blakeblackshear/frigate:stable
+    privileged: true
+    depends_on:
+      - mqtt
+    ports:
+      - "5001:5000"
+    environment:
+      FRIGATE_RTSP_URL: ${RTSP_URL}
+    volumes:
+      - ./frigate-config.yml:/config/config.yml
+      - ./frigate-storage:/media/frigate
+
   preprocessing:
     build: .
     depends_on:

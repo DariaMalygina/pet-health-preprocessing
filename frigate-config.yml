@@ -1,0 +1,24 @@
+mqtt:
+  host: mqtt
+
+detectors:
+  cpu1:
+    type: cpu
+
+cameras:
+  cat_cam:
+    ffmpeg:
+      inputs:
+        - path: "{FRIGATE_RTSP_URL}"
+          roles:
+            - detect
+    detect:
+      width: 1280
+      height: 720
+      fps: 5
+    objects:
+      track:
+        - cat
+detect:
+  enabled: true
+version: 0.16-0
