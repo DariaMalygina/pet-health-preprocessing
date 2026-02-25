@@ -15,92 +15,113 @@ class ClipCollector:
         self,
         rtsp_url,
         fps=10,
-        clip_seconds=4,
-        stride_seconds=2,
-        sub_resolution=(896, 512),
-        main_resolution=(2560, 1440),
-        bbox_scale=1.8,
+        prebuffer_seconds=2,
+        postbuffer_seconds=3,
+        start_stable_frames=5,
+        max_clip_seconds=30,
         camera_name="cat_cam"
     ):
         self.rtsp_url = rtsp_url
         self.fps = fps
         self.camera_name = camera_name
 
-        self.clip_length = fps * clip_seconds
-        self.stride_frames = fps * stride_seconds
-
-        self.buffer = deque(maxlen=self.clip_length)
-
         self.cap = cv2.VideoCapture(self.rtsp_url, cv2.CAP_FFMPEG)
         if not self.cap.isOpened():
             raise RuntimeError("Cannot open RTSP stream")
 
-        self.scale_x = main_resolution[0] / sub_resolution[0]
-        self.scale_y = main_resolution[1] / sub_resolution[1]
-        self.bbox_scale = bbox_scale
-
         self.lock = threading.Lock()
 
-        self.last_bbox = None
-        self.clip_roi = None
-        self.frames_since_last_save = 0
+        # ---------- PREBUFFER ----------
+        self.prebuffer_size = fps * prebuffer_seconds
+        self.prebuffer = deque(maxlen=self.prebuffer_size)
 
-        # TTL — если bbox не приходит N кадров → считаем объект ушёл
-        self.bbox_ttl = 0
-        self.ttl_max = 100  # ~10 секунд при 10 fps
+        # ---------- POSTBUFFER ----------
+        self.postbuffer_frames = fps * postbuffer_seconds
+        self.no_bbox_frames = 0
 
-        self.object_active = False
+        # ---------- START DEBOUNCE ----------
+        self.start_stable_frames = start_stable_frames
+        self.bbox_stable_counter = 0
 
+        # ---------- MAX DURATION ----------
+        self.max_clip_frames = fps * max_clip_seconds
+        self.recorded_frames = 0
+
+        # ---------- STATE ----------
+        self.recording = False
+        self.writer = None
         self.current_event_id = None
-        self.window_index = 0
+        self.bbox_recent = False
 
-    # ---------------- MQTT UPDATE ----------------
+    # ================= MQTT UPDATE =================
 
     def update_bbox(self, bbox, event_id=None):
         if bbox is None:
             return
 
-        x1, y1, x2, y2 = bbox
-
-        x1 = int(x1 * self.scale_x)
-        x2 = int(x2 * self.scale_x)
-        y1 = int(y1 * self.scale_y)
-        y2 = int(y2 * self.scale_y)
-
         with self.lock:
-            self.last_bbox = (x1, y1, x2, y2)
-            self.bbox_ttl = self.ttl_max
-            self.object_active = True
+            self.bbox_recent = True
+            self.bbox_stable_counter += 1
 
-            if self.current_event_id is None:
-                self.current_event_id = event_id
-                self.window_index = 0
+            if not self.recording:
+                if self.bbox_stable_counter >= self.start_stable_frames:
+                    self.start_recording(event_id)
 
-    # ---------------- EXPAND BBOX ----------------
+    # ================= START =================
 
-    def expand_bbox(self, x1, y1, x2, y2, frame_w, frame_h):
-        box_w = x2 - x1
-        box_h = y2 - y1
+    def start_recording(self, event_id):
+        self.recording = True
+        self.current_event_id = event_id
+        self.recorded_frames = 0
+        self.no_bbox_frames = 0
 
-        cx = x1 + box_w // 2
-        cy = y1 + box_h // 2
+        timestamp = int(time.time())
+        safe_event_id = str(event_id).replace(".", "_")
 
-        new_w = int(box_w * self.bbox_scale)
-        new_h = int(box_h * self.bbox_scale)
+        filename = (
+            f"{DATASET_DIR}/"
+            f"{self.camera_name}_"
+            f"{safe_event_id}_"
+            f"{timestamp}.mp4"
+        )
 
-        x1 = cx - new_w // 2
-        y1 = cy - new_h // 2
-        x2 = cx + new_w // 2
-        y2 = cy + new_h // 2
+        width = int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
 
-        x1 = max(0, x1)
-        y1 = max(0, y1)
-        x2 = min(frame_w, x2)
-        y2 = min(frame_h, y2)
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        self.writer = cv2.VideoWriter(
+            filename,
+            fourcc,
+            self.fps,
+            (width, height)
+        )
 
-        return x1, y1, x2, y2
+        print(f"Started recording: {filename}")
 
-    # ---------------- FRAME LOOP ----------------
+        # ---- write prebuffer safely ----
+        with self.lock:
+            prebuffer_copy = list(self.prebuffer)
+
+        for frame in prebuffer_copy:
+            self.writer.write(frame)
+            self.recorded_frames += 1
+
+    # ================= STOP =================
+
+    def stop_recording(self):
+        if self.writer:
+            self.writer.release()
+            self.writer = None
+
+        print("Stopped recording")
+
+        self.recording = False
+        self.current_event_id = None
+        self.bbox_stable_counter = 0
+        self.no_bbox_frames = 0
+        self.recorded_frames = 0
+
+    # ================= FRAME LOOP =================
 
     def read_frame(self):
         ret, frame = self.cap.read()
@@ -112,67 +133,30 @@ class ClipCollector:
             self.cap = cv2.VideoCapture(self.rtsp_url, cv2.CAP_FFMPEG)
             return
 
-        h, w = frame.shape[:2]
+        # всегда наполняем prebuffer
+        self.prebuffer.append(frame)
 
         with self.lock:
-            if self.bbox_ttl > 0:
-                self.bbox_ttl -= 1
-            else:
-                self.object_active = False
-                self.last_bbox = None
-                self.clip_roi = None
-                self.buffer.clear()
-                self.frames_since_last_save = 0
-                self.current_event_id = None
-                self.window_index = 0
+            if self.recording:
+                self.writer.write(frame)
+                self.recorded_frames += 1
 
-            current_bbox = self.last_bbox
-            active = self.object_active
+                # postbuffer логика
+                if self.bbox_recent:
+                    self.no_bbox_frames = 0
+                else:
+                    self.no_bbox_frames += 1
 
-        # фиксируем ROI один раз
-        if active and current_bbox and self.clip_roi is None:
-            x1, y1, x2, y2 = current_bbox
-            self.clip_roi = self.expand_bbox(x1, y1, x2, y2, w, h)
-            self.frames_since_last_save = 0
-            print("ROI locked")
+                # stop по postbuffer
+                if self.no_bbox_frames >= self.postbuffer_frames:
+                    self.stop_recording()
+                    return
 
-        # sliding window
-        if active and self.clip_roi:
-            x1, y1, x2, y2 = self.clip_roi
+                # защита от слишком длинных файлов
+                if self.recorded_frames >= self.max_clip_frames:
+                    print("Max clip duration reached")
+                    self.stop_recording()
+                    return
 
-            crop = frame[y1:y2, x1:x2]
-            crop = cv2.resize(crop, (224, 224))
-            self.buffer.append(crop)
-
-            if len(self.buffer) == self.clip_length:
-                self.frames_since_last_save += 1
-
-                if self.frames_since_last_save >= self.stride_frames:
-                    self.save_clip()
-                    self.frames_since_last_save = 0
-
-    # ---------------- SAVE ----------------
-
-    def save_clip(self):
-        if not self.current_event_id:
-            return
-
-        self.window_index += 1
-        safe_event_id = str(self.current_event_id).replace(".", "_")
-
-        filename = (
-            f"{DATASET_DIR}/"
-            f"{self.camera_name}_"
-            f"{safe_event_id}_"
-            f"win{self.window_index:02d}.mp4"
-        )
-
-        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
-        writer = cv2.VideoWriter(filename, fourcc, self.fps, (224, 224))
-
-        for frame in self.buffer:
-            writer.write(frame)
-
-        writer.release()
-
-        print(f"Saved clip: {filename}")
+            # сбрасываем флаг bbox после обработки кадра
+            self.bbox_recent = False
