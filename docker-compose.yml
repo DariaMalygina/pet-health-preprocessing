@@ -4,23 +4,33 @@ services:
 
   mqtt:
     image: eclipse-mosquitto
+    restart: unless-stopped
     ports:
       - "1883:1883"
 
   frigate:
     image: ghcr.io/blakeblackshear/frigate:stable
     privileged: true
+    restart: unless-stopped
     depends_on:
       - mqtt
     ports:
       - "5001:5000"
     environment:
-      FRIGATE_RTSP_URL: ${RTSP_URL}
+      FRIGATE_SUB_RTSP_URL: ${SUB_RTSP_URL}
     volumes:
       - ./frigate-config.yml:/config/config.yml
       - ./frigate-storage:/media/frigate
 
   preprocessing:
     build: .
+    restart: unless-stopped
     depends_on:
       - mqtt
+      - frigate
+    environment:
+      MQTT_HOST: ${MQTT_HOST}
+      MQTT_PORT: ${MQTT_PORT}
+      MAIN_RTSP_URL: ${MAIN_RTSP_URL}
+    volumes:
+      - ./dataset:/app/dataset

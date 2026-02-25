@@ -9,6 +9,6 @@ class Settings:
     MQTT_USER: str | None = os.getenv("MQTT_USER")
     MQTT_PASSWORD: str | None = os.getenv("MQTT_PASSWORD")
 
-    RTSP_URL: str | None = os.getenv("RTSP_URL")
+    MAIN_RTSP_URL: str | None = os.getenv("MAIN_RTSP_URL")
 
 settings = Settings()

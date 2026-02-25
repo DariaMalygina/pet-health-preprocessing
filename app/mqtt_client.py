@@ -1,37 +1,47 @@
 import json
 import paho.mqtt.client as mqtt
 
+from app.clip_collector import ClipCollector
 from app.config import settings
 
+collector = ClipCollector(
+    settings.MAIN_RTSP_URL,
+    camera_name="cat_cam"
+)
 
 def on_connect(client, userdata, flags, rc):
     if rc == 0:
         print("Connected to MQTT")
         client.subscribe("frigate/events")
     else:
-        print(f"Failed to connect to MQTT. Code: {rc}")
-
+        print(f"Failed to connect. Code: {rc}")
 
 def on_message(client, userdata, msg):
     try:
-        payload_raw = msg.payload.decode()
-        payload = json.loads(payload_raw)
+        payload = json.loads(msg.payload.decode())
+        after = payload.get("after")
 
-        print(f"Received: {payload}")
+        if not after:
+            return
 
-        # Здесь позже будет:
-        # segmenter.handle(payload)
+        if after.get("label") != "cat":
+            return
 
-    except json.JSONDecodeError:
-        print("Received invalid JSON payload")
+        bbox = after.get("box")
+        event_id = after.get("id")
+
+        if bbox:
+            collector.update_bbox(
+                bbox=bbox,
+                event_id=event_id
+            )
+
     except Exception as e:
-        print(f"Error processing message: {e}")
-
+        print(f"MQTT error: {e}")
 
 def start_mqtt():
     client = mqtt.Client()
 
-    # если будет авторизация
     if settings.MQTT_USER:
         client.username_pw_set(
             settings.MQTT_USER,
