@@ -7,19 +7,20 @@ from collections import deque
 DATASET_DIR = "/app/dataset"
 os.makedirs(DATASET_DIR, exist_ok=True)
 
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
+#Если кадра нет 5 сек, OpenCV сразу выкинет ошибку, а не будет висеть полминуты.
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp|stimeout;5000000"
 
 
 class ClipCollector:
     def __init__(
-        self,
-        rtsp_url,
-        fps=10,
-        prebuffer_seconds=2,
-        postbuffer_seconds=3,
-        start_stable_frames=5,
-        max_clip_seconds=30,
-        camera_name="cat_cam"
+            self,
+            rtsp_url,
+            fps=10,
+            prebuffer_seconds=2,
+            postbuffer_seconds=15,
+            start_stable_frames=5,
+            max_clip_seconds=20,  # Изменили лимит на 20 секунд
+            camera_name="cat_cam"
     ):
         self.rtsp_url = rtsp_url
         self.fps = fps
@@ -29,15 +30,16 @@ class ClipCollector:
         if not self.cap.isOpened():
             raise RuntimeError("Cannot open RTSP stream")
 
-        self.lock = threading.Lock()
+        # Используем RLock для предотвращения взаимной блокировки (Deadlock)
+        self.lock = threading.RLock()
 
         # ---------- PREBUFFER ----------
         self.prebuffer_size = fps * prebuffer_seconds
         self.prebuffer = deque(maxlen=self.prebuffer_size)
 
-        # ---------- POSTBUFFER ----------
-        self.postbuffer_frames = fps * postbuffer_seconds
-        self.no_bbox_frames = 0
+        # ---------- TIMING & POSTBUFFER ----------
+        self.postbuffer_seconds = postbuffer_seconds
+        self.last_bbox_time = 0.0  # Будем хранить реальное время последнего MQTT-сообщения
 
         # ---------- START DEBOUNCE ----------
         self.start_stable_frames = start_stable_frames
@@ -47,11 +49,14 @@ class ClipCollector:
         self.max_clip_frames = fps * max_clip_seconds
         self.recorded_frames = 0
 
+        # ---------- WATCHDOG ----------
+        self.last_frame_time = time.time()
+        self.frame_timeout_seconds = 5
+
         # ---------- STATE ----------
         self.recording = False
         self.writer = None
         self.current_event_id = None
-        self.bbox_recent = False
 
     # ================= MQTT UPDATE =================
 
@@ -60,7 +65,7 @@ class ClipCollector:
             return
 
         with self.lock:
-            self.bbox_recent = True
+            self.last_bbox_time = time.time()  # Фиксируем реальное время
             self.bbox_stable_counter += 1
 
             if not self.recording:
@@ -73,7 +78,6 @@ class ClipCollector:
         self.recording = True
         self.current_event_id = event_id
         self.recorded_frames = 0
-        self.no_bbox_frames = 0
 
         timestamp = int(time.time())
         safe_event_id = str(event_id).replace(".", "_")
@@ -98,7 +102,7 @@ class ClipCollector:
 
         print(f"Started recording: {filename}")
 
-        # ---- write prebuffer safely ----
+        # Безопасная копия prebuffer. При бесшовном рестарте это создаст 2-секундное перекрытие!
         with self.lock:
             prebuffer_copy = list(self.prebuffer)
 
@@ -118,20 +122,33 @@ class ClipCollector:
         self.recording = False
         self.current_event_id = None
         self.bbox_stable_counter = 0
-        self.no_bbox_frames = 0
         self.recorded_frames = 0
+
+    # ================= RECONNECT =================
+
+    def reconnect(self):
+        print("Reconnecting RTSP...")
+        self.cap.release()
+        time.sleep(1)
+        self.cap = cv2.VideoCapture(self.rtsp_url, cv2.CAP_FFMPEG)
+        self.last_frame_time = time.time()
 
     # ================= FRAME LOOP =================
 
     def read_frame(self):
+        # watchdog
+        if time.time() - self.last_frame_time > self.frame_timeout_seconds:
+            self.reconnect()
+            return
+
         ret, frame = self.cap.read()
 
         if not ret:
-            print("RTSP reconnect...")
-            self.cap.release()
-            time.sleep(1)
-            self.cap = cv2.VideoCapture(self.rtsp_url, cv2.CAP_FFMPEG)
+            print("Frame read failed")
+            self.reconnect()
             return
+
+        self.last_frame_time = time.time()
 
         # всегда наполняем prebuffer
         self.prebuffer.append(frame)
@@ -141,22 +158,22 @@ class ClipCollector:
                 self.writer.write(frame)
                 self.recorded_frames += 1
 
-                # postbuffer логика
-                if self.bbox_recent:
-                    self.no_bbox_frames = 0
-                else:
-                    self.no_bbox_frames += 1
-
-                # stop по postbuffer
-                if self.no_bbox_frames >= self.postbuffer_frames:
+                # 1. Проверка на отсутствие кошки (Postbuffer) по реальному времени
+                time_since_last_bbox = time.time() - self.last_bbox_time
+                if time_since_last_bbox >= self.postbuffer_seconds:
+                    print(f"No cat detected for {self.postbuffer_seconds}s. Stopping.")
                     self.stop_recording()
                     return
 
-                # защита от слишком длинных файлов
+                # 2. Проверка на лимит видео (20 секунд)
                 if self.recorded_frames >= self.max_clip_frames:
-                    print("Max clip duration reached")
+                    print(f"Max clip duration ({self.max_clip_frames / self.fps}s) reached.")
+                    event_id_copy = self.current_event_id
                     self.stop_recording()
-                    return
 
-            # сбрасываем флаг bbox после обработки кадра
-            self.bbox_recent = False
+                    # Если кошка все еще тут, сразу начинаем новое видео
+                    # Благодаря записи пребуфера мы получим перекрытие кадров на стыке
+                    if time.time() - self.last_bbox_time < self.postbuffer_seconds:
+                        print("Cat still present, seamless restart with overlap...")
+                        self.start_recording(event_id_copy)
+                    return
