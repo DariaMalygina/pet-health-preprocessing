@@ -29,6 +29,6 @@ services:
     environment:
       MQTT_HOST: ${MQTT_HOST}
       MQTT_PORT: ${MQTT_PORT}
-      MAIN_RTSP_URL: ${MAIN_RTSP_URL}
+      MAIN_RTSP_URL: rtsp://frigate:8554/cat_cam_sub
     volumes:
       - ./dataset:/app/dataset

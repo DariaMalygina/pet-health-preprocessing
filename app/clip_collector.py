@@ -16,9 +16,9 @@ class ClipCollector:
             self,
             rtsp_url,
             fps=10,
-            prebuffer_seconds=2,
-            postbuffer_seconds=15,
-            start_stable_frames=5,
+            prebuffer_seconds=7,
+            postbuffer_seconds=10,
+            start_stable_frames=2,
             max_clip_seconds=20,  # Изменили лимит на 20 секунд
             camera_name="cat_cam"
     ):
@@ -26,9 +26,13 @@ class ClipCollector:
         self.fps = fps
         self.camera_name = camera_name
 
+        print(f"Connecting to {self.rtsp_url}...")
         self.cap = cv2.VideoCapture(self.rtsp_url, cv2.CAP_FFMPEG)
-        if not self.cap.isOpened():
-            raise RuntimeError("Cannot open RTSP stream")
+        while not self.cap.isOpened():
+            print("Stream not ready yet. Waiting 3 seconds...")
+            time.sleep(3)
+            self.cap = cv2.VideoCapture(self.rtsp_url, cv2.CAP_FFMPEG)
+        print("Successfully connected to stream!")
 
         # Используем RLock для предотвращения взаимной блокировки (Deadlock)
         self.lock = threading.RLock()

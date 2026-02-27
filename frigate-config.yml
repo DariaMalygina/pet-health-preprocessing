@@ -1,6 +1,12 @@
 mqtt:
   host: mqtt
 
+# 1. Добавляем go2rtc, который забирает поток с камеры
+go2rtc:
+  streams:
+    cat_cam_sub:
+      - "{FRIGATE_SUB_RTSP_URL}"
+
 detectors:
   cpu1:
     type: cpu
@@ -9,7 +15,8 @@ cameras:
   cat_cam:
     ffmpeg:
       inputs:
-        - path: "{FRIGATE_SUB_RTSP_URL}"
+        # 2. Направляем Frigate на его же собственный прокси-поток
+        - path: rtsp://127.0.0.1:8554/cat_cam_sub
           roles:
             - detect
     detect:
@@ -19,6 +26,7 @@ cameras:
     objects:
       track:
         - cat
+
 detect:
   enabled: true
 version: 0.16-0
